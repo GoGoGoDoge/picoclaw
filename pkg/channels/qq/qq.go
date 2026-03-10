@@ -1,8 +1,16 @@
 package qq
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -15,6 +23,7 @@ import (
 	"github.com/tencent-connect/botgo/openapi"
 	"github.com/tencent-connect/botgo/token"
 	"golang.org/x/oauth2"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/sipeed/picoclaw/pkg/bus"
 	"github.com/sipeed/picoclaw/pkg/channels"
@@ -304,9 +313,9 @@ func (c *QQChannel) StartTyping(ctx context.Context, chatID string) (func(), err
 }
 
 // SendMedia implements the channels.MediaSender interface.
-// QQ RichMediaMessage requires an HTTP/HTTPS URL — local file paths are not supported.
-// If part.Ref is already an http(s) URL it is used directly; otherwise we try
-// the media store, and skip with a warning if the resolved path is not an HTTP URL.
+// Supports both URL-based media and local file uploads via base64 encoding.
+// For URLs: uses two-step upload (upload to get file_info, then send message).
+// For local files: reads file, base64 encodes, uploads, then sends.
 func (c *QQChannel) SendMedia(ctx context.Context, msg bus.OutboundMediaMessage) error {
 	if !c.IsRunning() {
 		return channels.ErrNotRunning
@@ -314,41 +323,17 @@ func (c *QQChannel) SendMedia(ctx context.Context, msg bus.OutboundMediaMessage)
 
 	chatKind := c.getChatKind(msg.ChatID)
 
-	for _, part := range msg.Parts {
-		// If the ref is already an HTTP(S) URL, use it directly.
-		mediaURL := part.Ref
-		if !isHTTPURL(mediaURL) {
-			// Try resolving through media store.
-			store := c.GetMediaStore()
-			if store == nil {
-				logger.WarnCF("qq", "QQ media requires HTTP/HTTPS URL, no media store available", map[string]any{
-					"ref": part.Ref,
-				})
-				continue
-			}
-
-			resolved, err := store.Resolve(part.Ref)
-			if err != nil {
-				logger.ErrorCF("qq", "Failed to resolve media ref", map[string]any{
-					"ref":   part.Ref,
-					"error": err.Error(),
-				})
-				continue
-			}
-
-			if !isHTTPURL(resolved) {
-				logger.WarnCF("qq", "QQ media requires HTTP/HTTPS URL, local files not supported", map[string]any{
-					"ref":      part.Ref,
-					"resolved": resolved,
-				})
-				continue
-			}
-
-			mediaURL = resolved
+	// Get last message ID for passive reply context.
+	var msgID string
+	if v, ok := c.lastMsgID.Load(msg.ChatID); ok {
+		if id, ok := v.(string); ok {
+			msgID = id
 		}
+	}
 
+	for _, part := range msg.Parts {
 		// Map part type to QQ file type: 1=image, 2=video, 3=audio, 4=file.
-		var fileType uint64
+		var fileType int
 		switch part.Type {
 		case "image":
 			fileType = 1
@@ -360,27 +345,79 @@ func (c *QQChannel) SendMedia(ctx context.Context, msg bus.OutboundMediaMessage)
 			fileType = 4 // file
 		}
 
-		richMedia := &dto.RichMediaMessage{
-			FileType:   fileType,
-			URL:        mediaURL,
-			SrvSendMsg: true,
-		}
+		// Determine media source: URL or local file.
+		mediaURL := part.Ref
+		var fileData []byte
+		var fileName string
 
-		var sendErr error
-		if chatKind == "group" {
-			_, sendErr = c.api.PostGroupMessage(ctx, msg.ChatID, richMedia)
+		if isHTTPURL(mediaURL) {
+			// Use URL directly - will be uploaded by QQ API.
 		} else {
-			_, sendErr = c.api.PostC2CMessage(ctx, msg.ChatID, richMedia)
+			// Try resolving through media store first.
+			store := c.GetMediaStore()
+			if store != nil {
+				resolved, err := store.Resolve(part.Ref)
+				if err == nil && isHTTPURL(resolved) {
+					mediaURL = resolved
+				} else {
+					// Not an HTTP URL, treat as local file path.
+					mediaURL = resolved
+				}
+			}
+
+			// If still not an HTTP URL, read as local file.
+			if !isHTTPURL(mediaURL) {
+				data, name, err := c.readLocalFile(mediaURL)
+				if err != nil {
+					logger.ErrorCF("qq", "Failed to read local file", map[string]any{
+						"ref":   part.Ref,
+						"error": err.Error(),
+					})
+					continue
+				}
+				fileData = data
+				fileName = name
+				mediaURL = "" // Clear URL since we're using file_data.
+			}
 		}
 
+		// Step 1: Upload media to get file_info.
+		var fileInfo string
+		var uploadErr error
+
+		if len(fileData) > 0 {
+			// Upload local file via base64.
+			fileInfo, uploadErr = c.uploadMediaWithFileData(ctx, msg.ChatID, chatKind, fileData, fileType, fileName, msgID)
+		} else {
+			// Upload via URL.
+			fileInfo, uploadErr = c.uploadMediaWithURL(ctx, msg.ChatID, chatKind, mediaURL, fileType, msgID)
+		}
+
+		if uploadErr != nil {
+			logger.ErrorCF("qq", "Failed to upload media", map[string]any{
+				"type":    part.Type,
+				"chat_id": msg.ChatID,
+				"error":   uploadErr.Error(),
+			})
+			return fmt.Errorf("qq upload media: %w", channels.ErrTemporary)
+		}
+
+		// Step 2: Send media message with file_info.
+		msgSeq := c.getMsgSeq(msg.ChatID)
+		sendErr := c.sendMediaMessage(ctx, msg.ChatID, chatKind, fileInfo, msgID, msgSeq)
 		if sendErr != nil {
-			logger.ErrorCF("qq", "Failed to send media", map[string]any{
+			logger.ErrorCF("qq", "Failed to send media message", map[string]any{
 				"type":    part.Type,
 				"chat_id": msg.ChatID,
 				"error":   sendErr.Error(),
 			})
 			return fmt.Errorf("qq send media: %w", channels.ErrTemporary)
 		}
+
+		logger.InfoCF("qq", "Media sent successfully", map[string]any{
+			"type":    part.Type,
+			"chat_id": msg.ChatID,
+		})
 	}
 
 	return nil
@@ -620,4 +657,225 @@ func sanitizeURLs(text string) string {
 
 		return scheme + domain + path
 	})
+}
+
+// readLocalFile reads a local file and returns its content, filename, and any error.
+// Enforces a 5MB size limit for base64 encoding (which expands by ~33%).
+func (c *QQChannel) readLocalFile(filePath string) ([]byte, string, error) {
+	fileInfo, err := os.Stat(filePath)
+	if err != nil {
+		return nil, "", fmt.Errorf("file not found: %w", err)
+	}
+
+	const maxSize = 5 * 1024 * 1024 // 5MB limit for base64 encoding
+	if fileInfo.Size() > maxSize {
+		return nil, "", fmt.Errorf("file too large: %d bytes (max 5MB for base64)", fileInfo.Size())
+	}
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read file: %w", err)
+	}
+
+	fileName := sanitizeFileName(fileInfo.Name())
+	return data, fileName, nil
+}
+
+// uploadMediaWithURL uploads media via URL and returns file_info.
+func (c *QQChannel) uploadMediaWithURL(ctx context.Context, chatID, chatKind, mediaURL string, fileType int, msgID string) (string, error) {
+	richMedia := &dto.RichMediaMessage{
+		EventID:    msgID,
+		FileType:   uint64(fileType),
+		URL:        mediaURL,
+		SrvSendMsg: false, // Only upload, don't send yet
+	}
+
+	var msg *dto.Message
+	var err error
+	if chatKind == "group" {
+		msg, err = c.api.PostGroupMessage(ctx, chatID, richMedia)
+	} else {
+		msg, err = c.api.PostC2CMessage(ctx, chatID, richMedia)
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("upload failed: %w", err)
+	}
+
+	return string(msg.FileInfo), nil
+}
+
+// uploadMediaWithFileData uploads media via base64-encoded file data and returns file_info.
+func (c *QQChannel) uploadMediaWithFileData(ctx context.Context, chatID, chatKind string, fileData []byte, fileType int, fileName, msgID string) (string, error) {
+	// Get access token
+	token, err := c.tokenSource.Token()
+	if err != nil {
+		return "", fmt.Errorf("failed to get token: %w", err)
+	}
+
+	// Base64 encode file data
+	base64Data := base64.StdEncoding.EncodeToString(fileData)
+
+	// Build request body
+	requestBody := map[string]interface{}{
+		"file_type":    fileType,
+		"file_data":    base64Data,
+		"srv_send_msg": false,
+	}
+
+	// Add filename for file type (4)
+	if fileType == 4 && fileName != "" {
+		requestBody["file_name"] = fileName
+	}
+
+	bodyBytes, err := json.Marshal(requestBody)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	// Determine API endpoint
+	var apiURL string
+	if chatKind == "group" {
+		apiURL = fmt.Sprintf("https://api.sgroup.qq.com/v2/groups/%s/files", chatID)
+	} else {
+		apiURL = fmt.Sprintf("https://api.sgroup.qq.com/v2/users/%s/files", chatID)
+	}
+
+	// Create HTTP request
+	req, err := http.NewRequestWithContext(ctx, "POST", apiURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("Authorization", "QQBot "+token.AccessToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	// Send request
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Read response
+	respBody, _ := io.ReadAll(resp.Body)
+
+	// Parse response
+	var uploadResp struct {
+		FileUUID string `json:"file_uuid"`
+		FileInfo string `json:"file_info"`
+		TTL      int    `json:"ttl"`
+		Code     int    `json:"code"`
+		Message  string `json:"message"`
+	}
+
+	if err := json.Unmarshal(respBody, &uploadResp); err != nil {
+		return "", fmt.Errorf("failed to parse response: %w", err)
+	}
+
+	if resp.StatusCode != 200 || uploadResp.Code != 0 {
+		return "", fmt.Errorf("upload failed: status=%d, code=%d, message=%s", resp.StatusCode, uploadResp.Code, uploadResp.Message)
+	}
+
+	return uploadResp.FileInfo, nil
+}
+
+// sendMediaMessage sends a rich media message using file_info.
+func (c *QQChannel) sendMediaMessage(ctx context.Context, chatID, chatKind, fileInfo, msgID string, msgSeq int) error {
+	// Get access token
+	token, err := c.tokenSource.Token()
+	if err != nil {
+		return fmt.Errorf("failed to get token: %w", err)
+	}
+
+	// Build request body
+	requestBody := map[string]interface{}{
+		"msg_type": 7, // Rich media message type
+		"media": map[string]string{
+			"file_info": fileInfo,
+		},
+		"msg_seq": msgSeq,
+	}
+
+	if msgID != "" {
+		requestBody["msg_id"] = msgID
+	}
+
+	bodyBytes, err := json.Marshal(requestBody)
+	if err != nil {
+		return fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	// Determine API endpoint
+	var apiURL string
+	if chatKind == "group" {
+		apiURL = fmt.Sprintf("https://api.sgroup.qq.com/v2/groups/%s/messages", chatID)
+	} else {
+		apiURL = fmt.Sprintf("https://api.sgroup.qq.com/v2/users/%s/messages", chatID)
+	}
+
+	// Create HTTP request
+	req, err := http.NewRequestWithContext(ctx, "POST", apiURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("Authorization", "QQBot "+token.AccessToken)
+	req.Header.Set("Content-Type", "application/json")
+
+	// Send request
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Parse response
+	var result map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return fmt.Errorf("failed to parse response: %w", err)
+	}
+
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("send failed: status=%d, response=%+v", resp.StatusCode, result)
+	}
+
+	return nil
+}
+
+// getMsgSeq generates a message sequence number for multi-part replies.
+func (c *QQChannel) getMsgSeq(chatID string) int {
+	timePart := time.Now().UnixMilli() % 100000000
+	random := rand.Intn(65536)
+	return int((timePart ^ int64(random)) % 65536)
+}
+
+// sanitizeFileName normalizes filename to UTF-8 NFC format required by QQ Bot API.
+// Handles:
+// 1. Unicode NFC normalization (converts macOS NFD to NFC)
+// 2. Removes ASCII control characters (0x00-0x1F, 0x7F)
+// 3. Trims whitespace
+// 4. URI decodes percent-encoded filenames
+func sanitizeFileName(name string) string {
+	if name == "" {
+		return name
+	}
+
+	result := strings.TrimSpace(name)
+
+	// Try URI decoding for percent-encoded filenames
+	if strings.Contains(result, "%") {
+		if decoded, err := url.QueryUnescape(result); err == nil {
+			result = decoded
+		}
+	}
+
+	// Unicode NFC normalization
+	result = norm.NFC.String(result)
+
+	// Remove ASCII control characters
+	controlChars := regexp.MustCompile(`[\x00-\x1F\x7F]`)
+	result = controlChars.ReplaceAllString(result, "")
+
+	return result
 }
