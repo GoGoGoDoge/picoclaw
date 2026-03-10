@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"github.com/sipeed/picoclaw/pkg/config"
 	"github.com/sipeed/picoclaw/pkg/identity"
 	"github.com/sipeed/picoclaw/pkg/logger"
+	"github.com/sipeed/picoclaw/pkg/media"
 )
 
 const (
@@ -442,14 +444,15 @@ func (c *QQChannel) handleC2CMessage() event.C2CMessageEventHandler {
 
 		// extract message content
 		content := data.Content
-		if content == "" {
-			logger.DebugC("qq", "Received empty message, ignoring")
+		if content == "" && len(data.Attachments) == 0 {
+			logger.DebugC("qq", "Received empty message with no attachments, ignoring")
 			return nil
 		}
 
 		logger.InfoCF("qq", "Received C2C message", map[string]any{
-			"sender": senderID,
-			"length": len(content),
+			"sender":      senderID,
+			"length":      len(content),
+			"attachments": len(data.Attachments),
 		})
 
 		// Store chat routing context.
@@ -458,6 +461,12 @@ func (c *QQChannel) handleC2CMessage() event.C2CMessageEventHandler {
 
 		// Reset msg_seq counter for new inbound message.
 		c.msgSeqCounters.Store(senderID, new(atomic.Uint64))
+
+		// Process attachments and download them to media store.
+		var mediaRefs []string
+		if len(data.Attachments) > 0 {
+			mediaRefs = c.processAttachments(data.Attachments, senderID)
+		}
 
 		metadata := map[string]string{}
 
@@ -477,7 +486,7 @@ func (c *QQChannel) handleC2CMessage() event.C2CMessageEventHandler {
 			senderID,
 			senderID,
 			content,
-			[]string{},
+			mediaRefs,
 			metadata,
 			sender,
 		)
@@ -505,8 +514,8 @@ func (c *QQChannel) handleGroupATMessage() event.GroupATMessageEventHandler {
 
 		// extract message content (remove @ bot part)
 		content := data.Content
-		if content == "" {
-			logger.DebugC("qq", "Received empty group message, ignoring")
+		if content == "" && len(data.Attachments) == 0 {
+			logger.DebugC("qq", "Received empty group message with no attachments, ignoring")
 			return nil
 		}
 
@@ -518,9 +527,10 @@ func (c *QQChannel) handleGroupATMessage() event.GroupATMessageEventHandler {
 		content = cleaned
 
 		logger.InfoCF("qq", "Received group AT message", map[string]any{
-			"sender": senderID,
-			"group":  data.GroupID,
-			"length": len(content),
+			"sender":      senderID,
+			"group":       data.GroupID,
+			"length":      len(content),
+			"attachments": len(data.Attachments),
 		})
 
 		// Store chat routing context using GroupID as chatID.
@@ -529,6 +539,12 @@ func (c *QQChannel) handleGroupATMessage() event.GroupATMessageEventHandler {
 
 		// Reset msg_seq counter for new inbound message.
 		c.msgSeqCounters.Store(data.GroupID, new(atomic.Uint64))
+
+		// Process attachments and download them to media store.
+		var mediaRefs []string
+		if len(data.Attachments) > 0 {
+			mediaRefs = c.processAttachments(data.Attachments, data.GroupID)
+		}
 
 		metadata := map[string]string{
 			"group_id": data.GroupID,
@@ -550,7 +566,7 @@ func (c *QQChannel) handleGroupATMessage() event.GroupATMessageEventHandler {
 			senderID,
 			data.GroupID,
 			content,
-			[]string{},
+			mediaRefs,
 			metadata,
 			sender,
 		)
@@ -878,4 +894,145 @@ func sanitizeFileName(name string) string {
 	result = controlChars.ReplaceAllString(result, "")
 
 	return result
+}
+
+// processAttachments downloads attachments and stores them in the media store.
+// Returns a list of media references that can be used in InboundMessage.
+func (c *QQChannel) processAttachments(attachments []*dto.MessageAttachment, chatID string) []string {
+	if len(attachments) == 0 {
+		return nil
+	}
+
+	store := c.GetMediaStore()
+	if store == nil {
+		logger.WarnC("qq", "Media store not available, cannot process attachments")
+		return nil
+	}
+
+	// Build scope for media lifecycle tracking
+	scope := channels.BuildMediaScope("qq", chatID, "")
+
+	var mediaRefs []string
+	for _, att := range attachments {
+		if att.URL == "" {
+			logger.DebugC("qq", "Attachment has no URL, skipping")
+			continue
+		}
+
+		logger.InfoCF("qq", "Processing attachment", map[string]any{
+			"filename":     att.FileName,
+			"content_type": att.ContentType,
+			"size":         att.Size,
+			"url":          att.URL,
+		})
+
+		// Download the attachment
+		data, err := c.downloadAttachment(att.URL)
+		if err != nil {
+			logger.ErrorCF("qq", "Failed to download attachment", map[string]any{
+				"url":   att.URL,
+				"error": err.Error(),
+			})
+			continue
+		}
+
+		// Save to temporary file
+		tmpFile, err := c.saveToTempFile(data, att.FileName)
+		if err != nil {
+			logger.ErrorCF("qq", "Failed to save attachment to temp file", map[string]any{
+				"filename": att.FileName,
+				"error":    err.Error(),
+			})
+			continue
+		}
+
+		// Prepare metadata
+		meta := media.MediaMeta{
+			Filename:    att.FileName,
+			ContentType: att.ContentType,
+			Source:      "qq",
+		}
+
+		// Store in media store
+		ref, err := store.Store(tmpFile, meta, scope)
+		if err != nil {
+			logger.ErrorCF("qq", "Failed to store attachment", map[string]any{
+				"filename": att.FileName,
+				"error":    err.Error(),
+			})
+			os.Remove(tmpFile) // Clean up temp file on error
+			continue
+		}
+
+		mediaRefs = append(mediaRefs, ref)
+		logger.InfoCF("qq", "Attachment stored successfully", map[string]any{
+			"filename": att.FileName,
+			"ref":      ref,
+		})
+	}
+
+	return mediaRefs
+}
+
+// downloadAttachment downloads a file from the given URL.
+func (c *QQChannel) downloadAttachment(url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(c.ctx, "GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download failed with status: %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+
+	return data, nil
+}
+
+// saveToTempFile saves data to a temporary file and returns the file path.
+func (c *QQChannel) saveToTempFile(data []byte, filename string) (string, error) {
+	// Create temp directory if it doesn't exist
+	tempDir := filepath.Join(os.TempDir(), "picoclaw_media")
+	if err := os.MkdirAll(tempDir, 0755); err != nil {
+		return "", fmt.Errorf("failed to create temp directory: %w", err)
+	}
+
+	// Generate unique filename
+	ext := filepath.Ext(filename)
+	if ext == "" {
+		ext = ".dat"
+	}
+	tempFile := filepath.Join(tempDir, fmt.Sprintf("qq_%d%s", time.Now().UnixNano(), ext))
+
+	// Write data to file
+	if err := os.WriteFile(tempFile, data, 0644); err != nil {
+		return "", fmt.Errorf("failed to write temp file: %w", err)
+	}
+
+	return tempFile, nil
+}
+
+// inferMediaType infers the media type from content type.
+func (c *QQChannel) inferMediaType(contentType string) string {
+	contentType = strings.ToLower(contentType)
+	switch {
+	case strings.HasPrefix(contentType, "image/"):
+		return "image"
+	case strings.HasPrefix(contentType, "video/"):
+		return "video"
+	case strings.HasPrefix(contentType, "audio/"), contentType == "voice":
+		return "audio"
+	default:
+		return "file"
+	}
 }
