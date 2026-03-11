@@ -50,6 +50,7 @@ type QQChannel struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	sessionManager botgo.SessionManager
+	workspacePath  string // workspace directory for saving attachments
 
 	// Chat routing: track whether a chatID is group or direct.
 	chatType sync.Map // chatID → "group" | "direct"
@@ -69,7 +70,7 @@ type QQChannel struct {
 	stopOnce sync.Once
 }
 
-func NewQQChannel(cfg config.QQConfig, messageBus *bus.MessageBus) (*QQChannel, error) {
+func NewQQChannel(cfg config.QQConfig, messageBus *bus.MessageBus, workspacePath string) (*QQChannel, error) {
 	base := channels.NewBaseChannel("qq", cfg, messageBus, cfg.AllowFrom,
 		channels.WithMaxMessageLength(cfg.MaxMessageLength),
 		channels.WithGroupTrigger(cfg.GroupTrigger),
@@ -77,10 +78,11 @@ func NewQQChannel(cfg config.QQConfig, messageBus *bus.MessageBus) (*QQChannel, 
 	)
 
 	return &QQChannel{
-		BaseChannel: base,
-		config:      cfg,
-		dedup:       make(map[string]time.Time),
-		done:        make(chan struct{}),
+		BaseChannel:   base,
+		config:        cfg,
+		workspacePath: workspacePath,
+		dedup:         make(map[string]time.Time),
+		done:          make(chan struct{}),
 	}, nil
 }
 
@@ -896,7 +898,7 @@ func sanitizeFileName(name string) string {
 	return result
 }
 
-// processAttachments downloads attachments and stores them in the media store.
+// processAttachments downloads attachments and saves them to the workspace directory.
 // Returns a list of media references that can be used in InboundMessage.
 func (c *QQChannel) processAttachments(attachments []*dto.MessageAttachment, chatID string) []string {
 	if len(attachments) == 0 {
@@ -911,6 +913,16 @@ func (c *QQChannel) processAttachments(attachments []*dto.MessageAttachment, cha
 
 	// Build scope for media lifecycle tracking
 	scope := channels.BuildMediaScope("qq", chatID, "")
+
+	// Create workspace uploads directory
+	uploadsDir := filepath.Join(c.workspacePath, "uploads")
+	if err := os.MkdirAll(uploadsDir, 0755); err != nil {
+		logger.ErrorCF("qq", "Failed to create uploads directory", map[string]any{
+			"path":  uploadsDir,
+			"error": err.Error(),
+		})
+		return nil
+	}
 
 	var mediaRefs []string
 	for _, att := range attachments {
@@ -936,10 +948,10 @@ func (c *QQChannel) processAttachments(attachments []*dto.MessageAttachment, cha
 			continue
 		}
 
-		// Save to temporary file
-		tmpFile, err := c.saveToTempFile(data, att.FileName)
+		// Save to workspace uploads directory
+		savedPath, err := c.saveToWorkspace(data, att.FileName, uploadsDir)
 		if err != nil {
-			logger.ErrorCF("qq", "Failed to save attachment to temp file", map[string]any{
+			logger.ErrorCF("qq", "Failed to save attachment to workspace", map[string]any{
 				"filename": att.FileName,
 				"error":    err.Error(),
 			})
@@ -953,20 +965,20 @@ func (c *QQChannel) processAttachments(attachments []*dto.MessageAttachment, cha
 			Source:      "qq",
 		}
 
-		// Store in media store
-		ref, err := store.Store(tmpFile, meta, scope)
+		// Register in media store so the agent loop can resolve the ref
+		ref, err := store.Store(savedPath, meta, scope)
 		if err != nil {
-			logger.ErrorCF("qq", "Failed to store attachment", map[string]any{
+			logger.ErrorCF("qq", "Failed to register attachment in media store", map[string]any{
 				"filename": att.FileName,
 				"error":    err.Error(),
 			})
-			os.Remove(tmpFile) // Clean up temp file on error
 			continue
 		}
 
 		mediaRefs = append(mediaRefs, ref)
-		logger.InfoCF("qq", "Attachment stored successfully", map[string]any{
+		logger.InfoCF("qq", "Attachment saved to workspace", map[string]any{
 			"filename": att.FileName,
+			"path":     savedPath,
 			"ref":      ref,
 		})
 	}
@@ -999,27 +1011,31 @@ func (c *QQChannel) downloadAttachment(url string) ([]byte, error) {
 	return data, nil
 }
 
-// saveToTempFile saves data to a temporary file and returns the file path.
-func (c *QQChannel) saveToTempFile(data []byte, filename string) (string, error) {
-	// Create temp directory if it doesn't exist
-	tempDir := filepath.Join(os.TempDir(), "picoclaw_media")
-	if err := os.MkdirAll(tempDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create temp directory: %w", err)
+// saveToWorkspace saves data to the workspace uploads directory, preserving the original filename.
+// If a file with the same name already exists, a timestamp suffix is added to avoid overwriting.
+func (c *QQChannel) saveToWorkspace(data []byte, filename string, uploadsDir string) (string, error) {
+	// Sanitize filename: use NFC normalization and remove path separators
+	filename = norm.NFC.String(filename)
+	filename = filepath.Base(filename) // strip any directory components
+	if filename == "" || filename == "." {
+		filename = fmt.Sprintf("attachment_%d.dat", time.Now().UnixNano())
 	}
 
-	// Generate unique filename
-	ext := filepath.Ext(filename)
-	if ext == "" {
-		ext = ".dat"
+	destPath := filepath.Join(uploadsDir, filename)
+
+	// If file already exists, add timestamp suffix to avoid overwriting
+	if _, err := os.Stat(destPath); err == nil {
+		ext := filepath.Ext(filename)
+		name := strings.TrimSuffix(filename, ext)
+		destPath = filepath.Join(uploadsDir, fmt.Sprintf("%s_%d%s", name, time.Now().UnixNano(), ext))
 	}
-	tempFile := filepath.Join(tempDir, fmt.Sprintf("qq_%d%s", time.Now().UnixNano(), ext))
 
 	// Write data to file
-	if err := os.WriteFile(tempFile, data, 0644); err != nil {
-		return "", fmt.Errorf("failed to write temp file: %w", err)
+	if err := os.WriteFile(destPath, data, 0644); err != nil {
+		return "", fmt.Errorf("failed to write file: %w", err)
 	}
 
-	return tempFile, nil
+	return destPath, nil
 }
 
 // inferMediaType infers the media type from content type.

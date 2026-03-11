@@ -8,6 +8,6 @@ import (
 
 func init() {
 	channels.RegisterFactory("qq", func(cfg *config.Config, b *bus.MessageBus) (channels.Channel, error) {
-		return NewQQChannel(cfg.Channels.QQ, b)
+		return NewQQChannel(cfg.Channels.QQ, b, cfg.WorkspacePath())
 	})
 }
